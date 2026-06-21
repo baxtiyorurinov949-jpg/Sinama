@@ -1,0 +1,963 @@
+import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import {
+  LayoutDashboard, Package, Users, ShoppingCart, Truck, BarChart3,
+  ClipboardCheck, Plus, X, Trash2, Pencil, Check, AlertTriangle,
+  Wallet, TrendingUp, Loader2, LogOut, RefreshCw,
+} from "lucide-react";
+import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from "recharts";
+
+// ---------- design tokens ----------
+const ink = "#232220", inkSoft = "#6b6258", paper = "#f7f4ed", surface = "#ffffff";
+const lineC = "#e3ddcc", navy = "#2b3a55", navySoft = "#e8ebf1";
+const rust = "#b5451f", rustSoft = "#fbe9e2", green = "#2f7a52";
+const mono = "ui-monospace, SFMono-Regular, Menlo, monospace";
+const MONTHS = ["Yan","Fev","Mar","Apr","May","Iyun","Iyul","Avg","Sen","Okt","Noy","Dek"];
+const FB_URL = "https://distributorlik-default-rtdb.firebaseio.com";
+const EMPTY = { products:[], customers:[], sales:[], purchases:[], payments:[], stockChecks:[], settings:{} };
+
+// ---------- Firebase REST helpers ----------
+async function fbLoad() {
+  try {
+    const res = await fetch(`${FB_URL}/dist.json`);
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const d = await res.json();
+    return d ? { ...EMPTY, ...d } : { ...EMPTY };
+  } catch(e) {
+    throw e;
+  }
+}
+
+async function fbSave(data) {
+  try {
+    await fetch(`${FB_URL}/dist.json`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    });
+  } catch(e) {
+    console.error("fbSave error", e);
+  }
+}
+
+// ---------- helpers ----------
+let _cnt = 0;
+function uid() { _cnt++; return `${Date.now()}_${_cnt}_${Math.random().toString(36).slice(2,7)}`; }
+function formatSom(n) {
+  const num = Number(n)||0, sign = num<0?"-":"";
+  return sign + Math.round(Math.abs(num)).toString().replace(/\B(?=(\d{3})+(?!\d))/g," ");
+}
+function formatDate(iso) {
+  const d=new Date(iso), p=n=>String(n).padStart(2,"0");
+  return `${p(d.getDate())}.${p(d.getMonth()+1)}.${d.getFullYear()}`;
+}
+function formatTime(d) { return d.toLocaleTimeString("uz-UZ"); }
+
+// Tuzatish #3: Mahalliy vaqt bilan ishlash uchun to'g'rilandi
+function toLocalDateStr(d) {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function bucketKey(iso, period) {
+  const d=new Date(iso);
+  if(period==="day") return toLocalDateStr(d);
+  if(period==="week") { 
+    const day=d.getDay(), diff=day===0?-6:1-day, m=new Date(d); 
+    m.setDate(d.getDate()+diff); 
+    return toLocalDateStr(m); 
+  }
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`;
+}
+function bucketLabel(key, period) {
+  if(period==="month") { const p=key.split("-"); return MONTHS[parseInt(p[1],10)-1]; }
+  const p=key.split("-"); return `${p[2]}.${p[1]}`;
+}
+function lastBuckets(period, count) {
+  const keys=[], now=new Date();
+  for(let i=count-1;i>=0;i--) { 
+    const d=new Date(now); 
+    if(period==="day") d.setDate(d.getDate()-i); 
+    else if(period==="week") d.setDate(d.getDate()-i*7); 
+    else d.setMonth(d.getMonth()-i); 
+    keys.push(bucketKey(d.toISOString(),period)); 
+  }
+  return Array.from(new Set(keys));
+}
+
+function customRangeBuckets(fromStr, toStr) {
+  if (!fromStr || !toStr) return [];
+  // Tuzatish #3: Stringni to'g'ri parse qilish
+  const fromParts = fromStr.split('-').map(Number);
+  const toParts = toStr.split('-').map(Number);
+  const from = new Date(fromParts[0], fromParts[1] - 1, fromParts[2]);
+  const to = new Date(toParts[0], toParts[1] - 1, toParts[2]);
+  
+  if (isNaN(from) || isNaN(to) || from > to) return [];
+  const keys = [];
+  const MAX_DAYS = 366;
+  const cur = new Date(from);
+  let i = 0;
+  while (cur <= to && i < MAX_DAYS) {
+    keys.push(toLocalDateStr(cur));
+    cur.setDate(cur.getDate() + 1);
+    i++;
+  }
+  return keys;
+}
+
+function computeConsumptionRows(customerId, productId, stockChecks, sales) {
+  const checks = stockChecks.filter(c=>c.customerId===customerId&&c.productId===productId).sort((a,b)=>new Date(a.date)-new Date(b.date));
+  const relSales = sales.filter(s=>s.customerId===customerId&&s.productId===productId);
+  let prevDate=null, prevRemaining=0;
+  return checks.map(c=>{
+    const checkDate=new Date(c.date);
+    const delivered=relSales.filter(s=>{ const d=new Date(s.date); return(!prevDate||d>prevDate)&&d<=checkDate; }).reduce((s,r)=>s+r.qty,0);
+    const consumed=prevRemaining+delivered-c.remainingQty;
+    const row={...c,delivered,consumed};
+    prevDate=checkDate; prevRemaining=c.remainingQty;
+    return row;
+  });
+}
+
+// ---------- small UI ----------
+function Eyebrow({children,color}) { return <div className="text-xs font-semibold uppercase tracking-widest mb-2" style={{color:color||inkSoft,letterSpacing:"0.1em"}}>{children}</div>; }
+function Card({children,style}) { return <div className="bg-white rounded-md p-4" style={{border:`1px solid ${lineC}`,...style}}>{children}</div>; }
+function Money({value,color}) { return <span className="tabular-nums font-bold" style={{color:color||ink,fontFamily:mono}}>{formatSom(value)}</span>; }
+function FieldLabel({children}) { return <div className="text-xs font-medium mb-1" style={{color:inkSoft}}>{children}</div>; }
+const inputStyle = {border:`1px solid ${lineC}`,color:ink};
+function TextInput(props) { return <input {...props} className={`w-full px-3 py-2 rounded-md text-sm bg-white ${props.className||""}`} style={{...inputStyle,...(props.style||{})}} />; }
+function Sel(props) { return <select {...props} className={`w-full px-3 py-2 rounded-md text-sm bg-white ${props.className||""}`} style={{...inputStyle,...(props.style||{})}}>{props.children}</select>; }
+function PrimaryButton({children,onClick,disabled}) { return <button type="button" onClick={onClick} disabled={disabled} className="w-full py-2.5 rounded-md text-sm font-semibold text-white" style={{background:disabled?inkSoft:navy}}>{children}</button>; }
+function ConfirmDelete({onConfirm}) {
+  const [c,setC]=useState(false);
+  if(c) return <span className="inline-flex items-center gap-1"><button onClick={onConfirm} className="p-1 rounded" style={{background:rustSoft}}><Check size={14} style={{color:rust}}/></button><button onClick={()=>setC(false)} className="p-1 rounded" style={{background:navySoft}}><X size={14} style={{color:navy}}/></button></span>;
+  return <button onClick={()=>setC(true)} className="p-1"><Trash2 size={14} style={{color:inkSoft}}/></button>;
+}
+function UnitToggle({unit,setUnit,unitsPerPack}) {
+  if(!unitsPerPack||unitsPerPack<=1) return null;
+  return <div className="flex gap-2">{["dona","pachka"].map(u=><button key={u} onClick={()=>setUnit(u)} className="flex-1 py-2 rounded-md text-xs font-semibold" style={{background:unit===u?navy:surface,color:unit===u?paper:inkSoft,border:`1px solid ${unit===u?navy:lineC}`}}>{u==="pachka"?`Pachka (${unitsPerPack} dona)`:"Dona"}</button>)}</div>;
+}
+function Centered({children}) { return <div className="min-h-screen w-full flex items-center justify-center px-4" style={{background:paper}}><div className="w-full max-w-sm">{children}</div></div>; }
+function MetricCard({icon:Icon,label,value,accent}) {
+  return <Card style={{borderTop:`3px solid ${accent||navy}`}}><div className="flex items-start justify-between mb-1"><Eyebrow>{label}</Eyebrow><Icon size={15} style={{color:accent||navy}}/></div><div className="text-lg font-bold tabular-nums" style={{color:ink,fontFamily:mono}}>{formatSom(value)}<span className="text-xs font-medium ml-1" style={{color:inkSoft}}>so'm</span></div></Card>;
+}
+
+const ALL_TABS=[
+  {id:"dashboard",label:"Bosh sahifa",icon:LayoutDashboard},
+  {id:"products",label:"Mahsulotlar",icon:Package},
+  {id:"customers",label:"Mijozlar",icon:Users},
+  {id:"sale",label:"Sotuv",icon:ShoppingCart},
+  {id:"purchase",label:"Xarid",icon:Truck},
+  {id:"stockcheck",label:"Qoldiq",icon:ClipboardCheck},
+  {id:"reports",label:"Hisobotlar",icon:BarChart3},
+];
+
+// ---------- Role screen ----------
+function RoleScreen({hasPin,onAdminEnter,onSetupPin,onXodimEnter}) {
+  const [mode,setMode]=useState(null);
+  const [pin,setPin]=useState("");
+  const [pin2,setPin2]=useState("");
+  const [name,setName]=useState("");
+  const [errorVal,setError]=useState("");
+
+  if(mode==="admin"&&!hasPin) return (
+    <Centered><Card>
+      <Eyebrow color={navy}>Admin PIN o'rnatish</Eyebrow>
+      <div className="flex flex-col gap-2.5">
+        <TextInput type="password" value={pin} onChange={e=>setPin(e.target.value)} placeholder="4 xonali PIN"/>
+        <TextInput type="password" value={pin2} onChange={e=>setPin2(e.target.value)} placeholder="PINni qaytaring"/>
+        {errorVal&&<div className="text-xs" style={{color:rust}}>{errorVal}</div>}
+        <PrimaryButton onClick={()=>{if(pin.length<4){setError("Kamida 4 ta belgi");return;}if(pin!==pin2){setError("PINlar mos kelmadi");return;}onSetupPin(pin);}}>O'rnatish va kirish</PrimaryButton>
+        <button onClick={()=>setMode(null)} className="text-xs" style={{color:inkSoft}}>← Ortga</button>
+      </div>
+    </Card></Centered>
+  );
+  if(mode==="admin"&&hasPin) return (
+    <Centered><Card>
+      <Eyebrow color={navy}>Admin PIN</Eyebrow>
+      <div className="flex flex-col gap-2.5">
+        <TextInput type="password" value={pin} onChange={e=>setPin(e.target.value)} placeholder="PIN kiriting"/>
+        {errorVal&&<div className="text-xs" style={{color:rust}}>{errorVal}</div>}
+        <PrimaryButton onClick={()=>onAdminEnter(pin,setError)}>Kirish</PrimaryButton>
+        <button onClick={()=>setMode(null)} className="text-xs" style={{color:inkSoft}}>← Ortga</button>
+      </div>
+    </Card></Centered>
+  );
+  if(mode==="xodim") return (
+    <Centered><Card>
+      <Eyebrow color={navy}>Xodim sifatida kirish</Eyebrow>
+      <div className="flex flex-col gap-2.5">
+        <TextInput value={name} onChange={e=>setName(e.target.value)} placeholder="Ismingiz (ixtiyoriy)"/>
+        <PrimaryButton onClick={()=>onXodimEnter(name)}>Davom etish</PrimaryButton>
+        <button onClick={()=>setMode(null)} className="text-xs" style={{color:inkSoft}}>← Ortga</button>
+      </div>
+    </Card></Centered>
+  );
+  return (
+    <Centered>
+      <div className="flex items-center gap-3 mb-6 justify-center">
+        <div className="w-9 h-9 rounded-md flex items-center justify-center" style={{background:navy}}><Truck size={18} color={paper}/></div>
+        <h1 className="text-lg font-bold" style={{color:ink}}>Distributorlik hisob-kitob</h1>
+      </div>
+      <div className="flex flex-col gap-2.5">
+        <button onClick={()=>setMode("admin")} className="py-3 rounded-md text-sm font-semibold text-white" style={{background:navy}}>Admin</button>
+        <button onClick={()=>setMode("xodim")} className="py-3 rounded-md text-sm font-semibold bg-white" style={{border:`1px solid ${lineC}`,color:ink}}>Xodim</button>
+      </div>
+    </Centered>
+  );
+}
+
+// ============================================================
+export default function App() {
+  const [tab, setTab] = useState("dashboard");
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [syncing, setSyncing] = useState(false);
+  const [lastSync, setLastSync] = useState(null);
+  const [products, setProducts] = useState([]);
+  const [customers, setCustomers] = useState([]);
+  const [sales, setSales] = useState([]);
+  const [purchases, setPurchases] = useState([]);
+  const [payments, setPayments] = useState([]);
+  const [stockChecks, setStockChecks] = useState([]);
+  const [settings, setSettings] = useState({});
+  const [role, setRole] = useState(null);
+  const [employeeName, setEmployeeName] = useState("");
+  const dataRef = useRef({ ...EMPTY });
+  const syncingRef = useRef(false);
+
+  const applyData = useCallback((data) => {
+    const d = { ...EMPTY, ...data };
+    setProducts(d.products); setCustomers(d.customers); setSales(d.sales);
+    setPurchases(d.purchases); setPayments(d.payments); setStockChecks(d.stockChecks);
+    setSettings(d.settings || {});
+    dataRef.current = d;
+    setLastSync(new Date());
+  }, []);
+
+  const refreshData = useCallback(async () => {
+    if (syncingRef.current) return;
+    syncingRef.current = true; setSyncing(true);
+    try { const d = await fbLoad(); applyData(d); setLoadError(""); }
+    catch(e) { setLoadError("Sinxronlashda xato: " + e.message); }
+    finally { syncingRef.current = false; setSyncing(false); }
+  }, [applyData]);
+
+  useEffect(() => {
+    let settled = false;
+    const fallback = setTimeout(() => {
+      if (settled) return; settled = true;
+      setLoadError("Ulanish vaqti o'tdi. Internetni tekshiring."); setLoading(false);
+    }, 8000);
+    (async () => {
+      try {
+        const d = await fbLoad();
+        if (settled) return; settled = true; clearTimeout(fallback);
+        applyData(d); setLoading(false);
+      } catch(e) {
+        if (settled) return; settled = true; clearTimeout(fallback);
+        setLoadError("Firebase ulanmadi: " + e.message); setLoading(false);
+      }
+    })();
+    return () => clearTimeout(fallback);
+  }, [applyData]);
+
+  useEffect(() => {
+    if (!role) return;
+    const interval = setInterval(refreshData, 15000);
+    return () => clearInterval(interval);
+  }, [role, refreshData]);
+
+  const persist = useCallback((key, next) => {
+    const updaters = { products:setProducts, customers:setCustomers, sales:setSales, purchases:setPurchases, payments:setPayments, stockChecks:setStockChecks, settings:setSettings };
+    updaters[key]?.(next);
+    dataRef.current = { ...dataRef.current, [key]: next };
+    fbSave(dataRef.current);
+  }, []);
+
+  const stockByProduct = useMemo(() => {
+    const map = {}; products.forEach(p=>map[p.id]=0);
+    purchases.forEach(pu=>{ map[pu.productId]=(map[pu.productId]||0)+pu.qty; });
+    sales.forEach(s=>{ map[s.productId]=(map[s.productId]||0)-s.qty; });
+    return map;
+  }, [products, purchases, sales]);
+
+  const debtByCustomer = useMemo(() => {
+    const map = {}; customers.forEach(c=>map[c.id]=0);
+    sales.forEach(s=>{ if(s.paymentType==="nasiya") map[s.customerId]=(map[s.customerId]||0)+s.totalPrice; });
+    payments.forEach(p=>{ map[p.customerId]=(map[p.customerId]||0)-p.amount; });
+    return map;
+  }, [customers, sales, payments]);
+
+  if (loading) return (
+    <div className="min-h-screen flex flex-col items-center justify-center gap-3" style={{background:paper}}>
+      <Loader2 className="animate-spin" style={{color:navy}} size={28}/>
+      <div className="text-sm" style={{color:inkSoft}}>Firebase'dan yuklanmoqda...</div>
+      {loadError && <div className="text-xs text-center max-w-xs p-3 rounded-md" style={{background:rustSoft,color:rust}}>{loadError}</div>}
+    </div>
+  );
+
+  if (!role) return (
+    <RoleScreen
+      hasPin={!!settings.adminPin}
+      onAdminEnter={(p,setErr)=>{ if(p===settings.adminPin) setRole("admin"); else setErr("PIN xato"); }}
+      onSetupPin={(p)=>{ persist("settings",{...settings,adminPin:p}); setRole("admin"); }}
+      onXodimEnter={(n)=>{ setEmployeeName(n.trim()); setRole("xodim"); }}
+    />
+  );
+
+  const visibleTabs = ALL_TABS.filter(t => role==="admin" || t.id!=="reports");
+
+  return (
+    <div className="min-h-screen w-full" style={{background:paper,color:ink}}>
+      <div className="max-w-3xl mx-auto px-4 sm:px-6 py-5">
+        <div className="flex items-center justify-between mb-1">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-md flex items-center justify-center flex-shrink-0" style={{background:navy}}><Truck size={18} color={paper}/></div>
+            <h1 className="text-base font-bold">Distributorlik</h1>
+          </div>
+          <div className="flex items-center gap-2 flex-shrink-0">
+            <button onClick={refreshData} disabled={syncing} className="flex items-center gap-1 text-xs font-semibold px-2.5 py-1.5 rounded-md" style={{border:`1px solid ${lineC}`,color:syncing?inkSoft:navy,background:surface}}>
+              <RefreshCw size={13} className={syncing?"animate-spin":""}/> {syncing?"...":"Yangilash"}
+            </button>
+            <button onClick={()=>{setRole(null);setEmployeeName("");}} className="flex items-center gap-1 text-xs" style={{color:inkSoft}}>
+              <LogOut size={13}/> {role==="admin"?"Admin":employeeName||"Xodim"}
+            </button>
+          </div>
+        </div>
+        {lastSync && <div className="text-xs mb-3" style={{color:inkSoft}}>🔄 {formatTime(lastSync)} · har 15 soniyada avtomatik{loadError&&<span style={{color:rust}}> · {loadError}</span>}</div>}
+
+        <div className="flex gap-1.5 mb-5 overflow-x-auto pb-1" style={{scrollbarWidth:"none"}}>
+          {visibleTabs.map(t=>{const Icon=t.icon;const active=tab===t.id;return(
+            <button key={t.id} onClick={()=>setTab(t.id)} className="flex items-center gap-1.5 px-3 py-2 rounded-md text-xs font-semibold flex-shrink-0" style={{background:active?navy:surface,color:active?paper:inkSoft,border:`1px solid ${active?navy:lineC}`}}>
+              <Icon size={14}/>{t.label}
+            </button>
+          );})}
+        </div>
+
+        {tab==="dashboard" && <Dashboard products={products} customers={customers} sales={sales} stockChecks={stockChecks} stockByProduct={stockByProduct} debtByCustomer={debtByCustomer} role={role}/>}
+        {tab==="products" && <ProductsTab products={products} stockByProduct={stockByProduct} persist={persist} role={role}/>}
+        {tab==="customers" && <CustomersTab customers={customers} debtByCustomer={debtByCustomer} persist={persist} payments={payments} role={role} employeeName={employeeName}/>}
+        {tab==="sale" && <SaleTab products={products} customers={customers} sales={sales} stockByProduct={stockByProduct} persist={persist} payments={payments} role={role} employeeName={employeeName}/>}
+        {tab==="purchase" && <PurchaseTab products={products} purchases={purchases} persist={persist} role={role} employeeName={employeeName}/>}
+        {tab==="stockcheck" && <StockCheckTab customers={customers} products={products} sales={sales} stockChecks={stockChecks} persist={persist} role={role} employeeName={employeeName}/>}
+        {tab==="reports" && role==="admin" && <ReportsTab sales={sales} products={products} customers={customers} stockChecks={stockChecks} stockByProduct={stockByProduct} debtByCustomer={debtByCustomer}/>}
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+function Dashboard({products,customers,sales,stockChecks,stockByProduct,debtByCustomer,role}) {
+  const todayKey=new Date().toDateString();
+  const todaySales=sales.filter(s=>new Date(s.date).toDateString()===todayKey);
+  const todayRevenue=todaySales.reduce((s,x)=>s+x.totalPrice,0);
+  const todayProfit=todaySales.reduce((s,x)=>s+(x.totalPrice-x.costSnapshot*x.qty),0);
+  const now=new Date();
+  const monthRevenue=sales.filter(s=>{const d=new Date(s.date);return d.getMonth()===now.getMonth()&&d.getFullYear()===now.getFullYear();}).reduce((s,x)=>s+x.totalPrice,0);
+  const totalDebt=Object.values(debtByCustomer).reduce((a,b)=>a+Math.max(b,0),0);
+  const inventoryValue=products.reduce((s,p)=>s+Math.max(stockByProduct[p.id]||0,0)*p.costPrice,0);
+  const topDebtors=customers.map(c=>({...c,debt:debtByCustomer[c.id]||0})).filter(c=>c.debt>0).sort((a,b)=>b.debt-a.debt).slice(0,5);
+  const todayChecks=stockChecks.filter(c=>new Date(c.date).toDateString()===todayKey).length;
+  const slowMovers=useMemo(()=>{
+    const map={};
+    customers.forEach(cust=>products.forEach(prod=>{
+      const rows=computeConsumptionRows(cust.id,prod.id,stockChecks,sales);
+      if(!rows.length) return;
+      const delivered=rows.reduce((s,r)=>s+r.delivered,0), consumed=rows.reduce((s,r)=>s+r.consumed,0);
+      if(!map[prod.id]) map[prod.id]={name:prod.name,delivered:0,consumed:0};
+      map[prod.id].delivered+=delivered; map[prod.id].consumed+=consumed;
+    }));
+    return Object.values(map).sort((a,b)=>a.consumed-b.consumed).slice(0,5);
+  },[customers,products,stockChecks,sales]);
+
+  return <div className="flex flex-col gap-4">
+    <div className="grid grid-cols-2 gap-3">
+      <MetricCard icon={Wallet} label="Bugungi savdo" value={todayRevenue} accent={navy}/>
+      <MetricCard icon={Wallet} label="Shu oy savdo" value={monthRevenue} accent={navy}/>
+      {role==="admin"&&<MetricCard icon={TrendingUp} label="Bugungi foyda" value={todayProfit} accent={green}/>}
+      <MetricCard icon={AlertTriangle} label="Umumiy qarz" value={totalDebt} accent={rust}/>
+    </div>
+    {role==="admin"&&<Card><Eyebrow color={navy}>Ombor qiymati</Eyebrow><div className="text-xl font-bold tabular-nums" style={{fontFamily:mono}}>{formatSom(inventoryValue)}<span className="text-sm font-medium ml-1" style={{color:inkSoft}}>so'm</span></div><div className="text-xs mt-1" style={{color:inkSoft}}>{products.length} mahsulot turi</div></Card>}
+    {topDebtors.length>0&&<Card><Eyebrow color={rust}>Eng katta qarzdorlar</Eyebrow><div className="flex flex-col gap-2">{topDebtors.map(c=><div key={c.id} className="flex justify-between text-sm"><span>{c.name}</span><Money value={c.debt} color={rust}/></div>)}</div></Card>}
+    <Card><Eyebrow color={navy}>Qoldiq tekshiruvlari</Eyebrow><div className="flex justify-between text-sm mb-1"><span style={{color:inkSoft}}>Jami</span><span className="font-semibold">{stockChecks.length} ta</span></div><div className="flex justify-between text-sm"><span style={{color:inkSoft}}>Bugun</span><span className="font-semibold">{todayChecks} ta</span></div></Card>
+    {slowMovers.length>0&&<Card><Eyebrow color={rust}>Sekin ketayotgan mahsulotlar</Eyebrow><div className="flex flex-col gap-2">{slowMovers.map(p=><div key={p.name} className="flex justify-between text-sm"><span>{p.name}</span><span style={{color:p.consumed<=0?rust:inkSoft}}>{p.consumed}/{p.delivered} dona</span></div>)}</div></Card>}
+  </div>;
+}
+
+// ============================================================
+function ProductsTab({products,stockByProduct,persist,role}) {
+  const [showForm,setShowForm]=useState(false);
+  const [editId,setEditId]=useState(null);
+  const [form,setForm]=useState({name:"",costPrice:"",salePrice:"",unitsPerPack:""});
+  const reset=()=>{setForm({name:"",costPrice:"",salePrice:"",unitsPerPack:""});setShowForm(false);setEditId(null);};
+  const submit=()=>{
+    if(!form.name.trim()) return;
+    const p={name:form.name.trim(),costPrice:parseFloat(form.costPrice)||0,salePrice:parseFloat(form.salePrice)||0,unitsPerPack:parseFloat(form.unitsPerPack)||1};
+    const next=editId?products.map(x=>x.id===editId?{...x,...p}:x):[...products,{id:uid(),...p}];
+    persist("products",next); reset();
+  };
+  const startEdit=p=>{setForm({name:p.name,costPrice:String(p.costPrice),salePrice:String(p.salePrice),unitsPerPack:p.unitsPerPack>1?String(p.unitsPerPack):""});setEditId(p.id);setShowForm(true);};
+  return <div className="flex flex-col gap-3">
+    {!showForm?<button onClick={()=>setShowForm(true)} className="flex items-center justify-center gap-1.5 py-2.5 rounded-md text-sm font-semibold" style={{border:`1px dashed ${navy}`,color:navy}}><Plus size={15}/>Mahsulot qo'shish</button>:
+    <Card><div className="flex flex-col gap-2.5">
+      <div><FieldLabel>Nomi</FieldLabel><TextInput value={form.name} onChange={e=>setForm({...form,name:e.target.value})} placeholder="Mahsulot nomi"/></div>
+      <div className="grid grid-cols-2 gap-2.5">
+        <div><FieldLabel>Kelish narxi</FieldLabel><TextInput type="number" value={form.costPrice} onChange={e=>setForm({...form,costPrice:e.target.value})}/></div>
+        <div><FieldLabel>Sotuv narxi</FieldLabel><TextInput type="number" value={form.salePrice} onChange={e=>setForm({...form,salePrice:e.target.value})}/></div>
+      </div>
+      <div><FieldLabel>Pachkada nechta dona</FieldLabel><TextInput type="number" value={form.unitsPerPack} onChange={e=>setForm({...form,unitsPerPack:e.target.value})} placeholder="1"/></div>
+      <div className="flex gap-2"><PrimaryButton onClick={submit}>{editId?"Saqlash":"Qo'shish"}</PrimaryButton><button onClick={reset} className="px-4 rounded-md text-sm" style={{border:`1px solid ${lineC}`,color:inkSoft}}>Bekor</button></div>
+    </div></Card>}
+    <div className="flex flex-col gap-2">
+      {products.length===0&&<div className="text-sm text-center py-6" style={{color:inkSoft}}>Hali mahsulot yo'q</div>}
+      {products.map(p=>{const stock=stockByProduct[p.id]||0;return<Card key={p.id}><div className="flex items-start justify-between"><div className="flex-1"><div className="font-semibold text-sm">{p.name}</div><div className="text-xs mt-1 flex gap-3 flex-wrap" style={{color:inkSoft}}><span>Kelish: {formatSom(p.costPrice)}</span><span>Sotuv: {formatSom(p.salePrice)}</span>{p.unitsPerPack>1&&<span>1 pachka={p.unitsPerPack} dona</span>}</div><div className="text-xs mt-1 font-semibold" style={{color:stock<=0?rust:green}}>Qoldiq: {stock} dona</div></div><div className="flex gap-1 items-center flex-shrink-0"><button onClick={()=>startEdit(p)} className="p-1"><Pencil size={14} style={{color:inkSoft}}/></button>{role==="admin"&&<ConfirmDelete onConfirm={()=>persist("products",products.filter(x=>x.id!==p.id))}/>}</div></div></Card>;})}
+    </div>
+  </div>;
+}
+
+// ============================================================
+function CustomersTab({customers,debtByCustomer,persist,payments,role,employeeName}) {
+  const [showForm,setShowForm]=useState(false);
+  const [editId,setEditId]=useState(null);
+  const [form,setForm]=useState({name:"",phone:"",district:""});
+  const [payingId,setPayingId]=useState(null);
+  const [payAmount,setPayAmount]=useState("");
+  const reset=()=>{setForm({name:"",phone:"",district:""});setShowForm(false);setEditId(null);};
+  const submit=()=>{
+    if(!form.name.trim()) return;
+    const p={name:form.name.trim(),phone:form.phone.trim(),district:form.district.trim()};
+    const next=editId?customers.map(x=>x.id===editId?{...x,...p}:x):[...customers,{id:uid(),...p}];
+    persist("customers",next); reset();
+  };
+  const startEdit=c=>{setForm({name:c.name,phone:c.phone||"",district:c.district||""});setEditId(c.id);setShowForm(true);};
+  const submitPayment=cId=>{
+    const amount=parseFloat(payAmount)||0; if(amount<=0) return;
+    persist("payments",[...payments,{id:uid(),date:new Date().toISOString(),customerId:cId,amount,note:"Qarz to'lovi",enteredBy:role==="admin"?"Admin":employeeName||"Xodim"}]);
+    setPayingId(null);setPayAmount("");
+  };
+  return <div className="flex flex-col gap-3">
+    {!showForm?<button onClick={()=>setShowForm(true)} className="flex items-center justify-center gap-1.5 py-2.5 rounded-md text-sm font-semibold" style={{border:`1px dashed ${navy}`,color:navy}}><Plus size={15}/>Mijoz qo'shish</button>:
+    <Card><div className="flex flex-col gap-2.5">
+      <div><FieldLabel>Nomi</FieldLabel><TextInput value={form.name} onChange={e=>setForm({...form,name:e.target.value})} placeholder="Apteka / korxona nomi"/></div>
+      <div><FieldLabel>Telefon</FieldLabel><TextInput value={form.phone} onChange={e=>setForm({...form,phone:e.target.value})} placeholder="+998..."/></div>
+      <div><FieldLabel>Tuman</FieldLabel><TextInput value={form.district} onChange={e=>setForm({...form,district:e.target.value})} placeholder="Masalan: Yunusobod"/></div>
+      <div className="flex gap-2"><PrimaryButton onClick={submit}>{editId?"Saqlash":"Qo'shish"}</PrimaryButton><button onClick={reset} className="px-4 rounded-md text-sm" style={{border:`1px solid ${lineC}`,color:inkSoft}}>Bekor</button></div>
+    </div></Card>}
+    <div className="flex flex-col gap-2">
+      {customers.length===0&&<div className="text-sm text-center py-6" style={{color:inkSoft}}>Hali mijoz yo'q</div>}
+      {customers.map(c=>{const debt=debtByCustomer[c.id]||0;return<Card key={c.id}><div className="flex items-start justify-between"><div className="flex-1"><div className="font-semibold text-sm">{c.name}</div>{c.phone&&<div className="text-xs mt-0.5" style={{color:inkSoft}}>{c.phone}</div>}{c.district&&<div className="text-xs" style={{color:inkSoft}}>📍 {c.district}</div>}<div className="text-xs mt-1 font-semibold" style={{color:debt>0?rust:green}}>Qarz: {formatSom(debt)} so'm</div></div><div className="flex gap-1 items-center flex-shrink-0"><button onClick={()=>startEdit(c)} className="p-1"><Pencil size={14} style={{color:inkSoft}}/></button>{role==="admin"&&<ConfirmDelete onConfirm={()=>persist("customers",customers.filter(x=>x.id!==c.id))}/>}</div></div>
+      {debt>0&&(payingId===c.id?<div className="flex gap-2 mt-2.5 pt-2.5" style={{borderTop:`1px solid ${lineC}`}}><TextInput type="number" value={payAmount} onChange={e=>setPayAmount(e.target.value)} placeholder="To'lov summasi" className="flex-1"/><button onClick={()=>submitPayment(c.id)} className="px-3 rounded-md text-sm font-semibold text-white" style={{background:green}}>Saqlash</button><button onClick={()=>setPayingId(null)} className="px-2"><X size={16} style={{color:inkSoft}}/></button></div>:<button onClick={()=>setPayingId(c.id)} className="mt-2.5 pt-2.5 text-xs font-semibold w-full text-left" style={{borderTop:`1px solid ${lineC}`,color:green}}>+ To'lov qabul qilish</button>)}
+      </Card>;})}
+    </div>
+  </div>;
+}
+
+// ============================================================
+function SaleTab({products,customers,sales,stockByProduct,persist,payments,role,employeeName}) {
+  const [productId,setProductId]=useState("");
+  const [customerId,setCustomerId]=useState("");
+  const [unit,setUnit]=useState("dona");
+  const [qty,setQty]=useState("1");
+  const [unitPrice,setUnitPrice]=useState("");
+  const [paymentType,setPaymentType]=useState("naqd");
+  const [paidNow,setPaidNow]=useState("");
+  const sel=products.find(p=>p.id===productId);
+  const upp=sel?.unitsPerPack||1;
+  const effQty=unit==="pachka"?(parseFloat(qty)||0)*upp:(parseFloat(qty)||0);
+  useEffect(()=>{if(sel){setUnitPrice(String(sel.salePrice));setUnit("dona");}}, [productId]);
+  const submit=()=>{
+    if(!productId||!customerId||effQty<=0) return;
+    const price=parseFloat(unitPrice)||0;
+    const sale={id:uid(),date:new Date().toISOString(),productId,productName:sel.name,customerId,customerName:customers.find(c=>c.id===customerId)?.name||"",qty:effQty,unitPrice:price,totalPrice:effQty*price,costSnapshot:sel.costPrice,paymentType,enteredBy:role==="admin"?"Admin":employeeName||"Xodim"};
+    const nextSales=[...sales,sale];
+    let nextPayments=payments;
+    if(paymentType==="nasiya"){const paid=parseFloat(paidNow)||0;if(paid>0) nextPayments=[...payments,{id:uid(),date:sale.date,customerId,amount:paid,note:"Sotuv vaqtida to'lov",enteredBy:sale.enteredBy}];}
+    persist("sales",nextSales); if(nextPayments!==payments) persist("payments",nextPayments);
+    setProductId("");setQty("1");setUnitPrice("");setPaidNow("");
+  };
+  const stock=productId ? (stockByProduct[productId]||0) : 0;
+  const recent=[...sales].sort((a,b)=>new Date(b.date)-new Date(a.date)).slice(0,15);
+  return <div className="flex flex-col gap-4">
+    <Card><Eyebrow color={navy}>Yangi sotuv</Eyebrow><div className="flex flex-col gap-2.5">
+      <div><FieldLabel>Mijoz</FieldLabel><Sel value={customerId} onChange={e=>setCustomerId(e.target.value)}><option value="">Tanlang...</option>{customers.map(c=><option key={c.id} value={c.id}>{c.name}{c.district?` (${c.district})`:""}</option>)}</Sel></div>
+      <div><FieldLabel>Mahsulot</FieldLabel><Sel value={productId} onChange={e=>setProductId(e.target.value)}><option value="">Tanlang...</option>{products.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</Sel>{productId && <div className="text-xs mt-1" style={{color:stock<=0?rust:inkSoft}}>Omborda: {stock} dona</div>}</div>
+      {sel&&upp>1&&<div><FieldLabel>Birlik</FieldLabel><UnitToggle unit={unit} setUnit={setUnit} unitsPerPack={upp}/></div>}
+      <div className="grid grid-cols-2 gap-2.5">
+        <div><FieldLabel>Miqdor ({unit==="pachka"?"pachka":"dona"})</FieldLabel><TextInput type="number" value={qty} onChange={e=>setQty(e.target.value)}/>{unit==="pachka"&&<div className="text-xs mt-1" style={{color:inkSoft}}>= {effQty} dona</div>}</div>
+        <div><FieldLabel>Narx (1 dona)</FieldLabel><TextInput type="number" value={unitPrice} onChange={e=>setUnitPrice(e.target.value)}/></div>
+      </div>
+      <div><FieldLabel>To'lov turi</FieldLabel><div className="flex gap-2">{["naqd","nasiya"].map(o=><button key={o} onClick={()=>setPaymentType(o)} className="flex-1 py-2 rounded-md text-sm font-semibold" style={{background:paymentType===o?navy:surface,color:paymentType===o?paper:inkSoft,border:`1px solid ${paymentType===o?navy:lineC}`}}>{o==="naqd"?"Naqd":"Nasiya"}</button>)}</div></div>
+      {paymentType==="nasiya"&&<div><FieldLabel>Hozir to'lov (ixtiyoriy)</FieldLabel><TextInput type="number" value={paidNow} onChange={e=>setPaidNow(e.target.value)} placeholder="0"/></div>}
+      {effQty>0&&unitPrice&&<div className="text-sm font-semibold" style={{color:navy}}>Jami: {formatSom(effQty*(parseFloat(unitPrice)||0))} so'm</div>}
+      <PrimaryButton onClick={submit} disabled={!productId||!customerId}>Sotuvni saqlash</PrimaryButton>
+    </div></Card>
+    <div><Eyebrow color={navy}>So'nggi sotuvlar</Eyebrow><div className="flex flex-col gap-2">
+      {recent.length===0&&<div className="text-sm" style={{color:inkSoft}}>Hali sotuv yo'q</div>}
+      {recent.map(s=><Card key={s.id}><div className="flex justify-between text-sm"><div><div className="font-semibold">{s.productName}</div><div className="text-xs" style={{color:inkSoft}}>{s.customerName} · {s.qty} dona · {formatDate(s.date)}</div></div><div className="text-right"><Money value={s.totalPrice}/><div className="text-xs font-semibold mt-0.5" style={{color:s.paymentType==="nasiya"?rust:green}}>{s.paymentType==="nasiya"?"Nasiya":"Naqd"}</div></div></div></Card>)}
+    </div></div>
+  </div>;
+}
+
+// ============================================================
+function PurchaseTab({products,purchases,persist,role,employeeName}) {
+  const [productId,setProductId]=useState("");
+  const [supplier,setSupplier]=useState("");
+  const [unit,setUnit]=useState("dona");
+  const [qtyVal,setQty]=useState("1");
+  const [costPrice,setCostPrice]=useState("");
+  const [isNew,setNewMode]=useState(false);
+  const [newName,setNewName]=useState("");
+  const [newUppVal,setNewUpp]=useState("");
+  const sel=products.find(p=>p.id===productId);
+  const upp=isNew?parseFloat(newUppVal)||1:sel?.unitsPerPack||1;
+  const effQty=unit==="pachka"?(parseFloat(qtyVal)||0)*upp:(parseFloat(qtyVal)||0);
+  const submit=()=>{
+    const cost=parseFloat(costPrice)||0; if(effQty<=0||!supplier.trim()) return;
+    let pid=productId, nextProducts=products;
+    if(isNew){if(!newName.trim()) return;const np={id:uid(),name:newName.trim(),costPrice:cost,salePrice:cost,unitsPerPack:parseFloat(newUppVal)||1};nextProducts=[...products,np];pid=np.id;}
+    else{if(!pid) return;nextProducts=products.map(p=>p.id===pid?{...p,costPrice:cost}:p);}
+    const pu={id:uid(),date:new Date().toISOString(),productId:pid,productName:isNew?newName.trim():sel?.name,supplier:supplier.trim(),qty:effQty,costPrice:cost,enteredBy:role==="admin"?"Admin":employeeName||"Xodim"};
+    persist("products",nextProducts); persist("purchases",[...purchases,pu]);
+    setSupplier("");setQty("1");setCostPrice("");setNewName("");setNewUpp("");setNewMode(false);setProductId("");setUnit("dona");
+  };
+  const recent=[...purchases].sort((a,b)=>new Date(b.date)-new Date(a.date)).slice(0,15);
+  return <div className="flex flex-col gap-4">
+    <Card><Eyebrow color={navy}>Yangi xarid</Eyebrow><div className="flex flex-col gap-2.5">
+      <div><FieldLabel>Ta'minotchi</FieldLabel><TextInput value={supplier} onChange={e=>setSupplier(e.target.value)} placeholder="Ta'minotchi nomi"/></div>
+      <div className="flex items-center justify-between"><FieldLabel>Mahsulot</FieldLabel><button onClick={()=>setNewMode(!isNew)} className="text-xs font-semibold mb-1" style={{color:navy}}>{isNew?"Mavjuddan tanlash":"+ Yangi mahsulot"}</button></div>
+      {isNew?<><TextInput value={newName} onChange={e=>setNewName(e.target.value)} placeholder="Yangi mahsulot nomi"/><TextInput type="number" value={newUppVal} onChange={e=>setNewUpp(e.target.value)} placeholder="Pachkada nechta dona (ixtiyoriy)"/></>:<Sel value={productId} onChange={e=>{setProductId(e.target.value);setUnit("dona");}}><option value="">Tanlang...</option>{products.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</Sel>}
+      {upp>1&&<div><FieldLabel>Birlik</FieldLabel><UnitToggle unit={unit} setUnit={setUnit} unitsPerPack={upp}/></div>}
+      <div className="grid grid-cols-2 gap-2.5">
+        <div><FieldLabel>Miqdor ({unit==="pachka"?"pachka":"dona"})</FieldLabel><TextInput type="number" value={qtyVal} onChange={e=>setQty(e.target.value)}/>{unit==="pachka"&&<div className="text-xs mt-1" style={{color:inkSoft}}>= {effQty} dona</div>}</div>
+        <div><FieldLabel>Kelish narxi (1 dona)</FieldLabel><TextInput type="number" value={costPrice} onChange={e=>setCostPrice(e.target.value)}/></div>
+      </div>
+      {effQty>0&&costPrice&&<div className="text-sm font-semibold" style={{color:navy}}>Jami: {formatSom(effQty*(parseFloat(costPrice)||0))} so'm</div>}
+      <PrimaryButton onClick={submit} disabled={!supplier.trim()||(!isNew&&!productId)||(isNew&&!newName.trim())}>Xaridni saqlash</PrimaryButton>
+    </div></Card>
+    <div><Eyebrow color={navy}>So'nggi xaridlar</Eyebrow><div className="flex flex-col gap-2">
+      {recent.length===0&&<div className="text-sm" style={{color:inkSoft}}>Hali xarid yo'q</div>}
+      {recent.map(pu=><Card key={pu.id}><div className="flex justify-between text-sm"><div><div className="font-semibold">{pu.productName}</div><div className="text-xs" style={{color:inkSoft}}>{pu.supplier} · {pu.qty} dona · {formatDate(pu.date)}</div></div><Money value={pu.qty*pu.costPrice}/></div></Card>)}
+    </div></div>
+  </div>;
+}
+
+// ============================================================
+function StockCheckTab({customers,products,sales,stockChecks,persist,role,employeeName}) {
+  const [customerId,setCustomerId]=useState("");
+  const [productId,setProductId]=useState("");
+  const [unit,setUnit]=useState("dona");
+  const [qtyVal,setQty]=useState("");
+  const [editId,setEditId]=useState(null);
+  const sel=products.find(p=>p.id===productId);
+  const upp=sel?.unitsPerPack||1;
+  const effQty=unit==="pachka"?(parseFloat(qtyVal)||0)*upp:(parseFloat(qtyVal)||0);
+  const resetForm=()=>{ setCustomerId(""); setProductId(""); setQty(""); setUnit("dona"); setEditId(null); };
+  const startEdit=(entry)=>{
+    setCustomerId(entry.customerId);
+    setProductId(entry.productId);
+    setUnit("dona");
+    setQty(String(entry.remainingQty));
+    setEditId(entry.id);
+  };
+  const submit=()=>{
+    if(!customerId||!productId||qtyVal==="") return;
+    if(editId){
+      persist("stockChecks",stockChecks.map(c=>c.id===editId?{...c,customerId,customerName:customers.find(x=>x.id===customerId)?.name||"",productId,productName:sel?.name||"",remainingQty:effQty}:c));
+    } else {
+      const entry={id:uid(),date:new Date().toISOString(),customerId,customerName:customers.find(c=>c.id===customerId)?.name||"",productId,productName:sel?.name||"",remainingQty:effQty,enteredBy:role==="admin"?"Admin":employeeName||"Xodim"};
+      persist("stockChecks",[...stockChecks,entry]);
+    }
+    resetForm();
+  };
+  const removeEntry=(id)=>{
+    persist("stockChecks",stockChecks.filter(c=>c.id!==id));
+    if(editId===id) resetForm();
+  };
+  const customerHistory=useMemo(()=>{
+    const prodIds=Array.from(new Set(stockChecks.filter(c=>c.customerId===customerId).map(c=>c.productId)));
+    return prodIds.map(pid=>{const prod=products.find(p=>p.id===pid);return{productId:pid,productName:prod?.name||"—",rows:computeConsumptionRows(customerId,pid,stockChecks,sales).slice().reverse()};});
+  },[customerId,stockChecks,sales,products]);
+  const byDistrict=useMemo(()=>{
+    const dm={};
+    customers.forEach(cust=>{
+      const d=cust.district&&cust.district.trim()?cust.district.trim():"Noma'lum";
+      if(!dm[d]) dm[d]={};
+      products.forEach(prod=>{
+        const rows=computeConsumptionRows(cust.id,prod.id,stockChecks,sales);
+        if(!rows.length) return;
+        const delivered=rows.reduce((s,r)=>s+r.delivered,0),consumed=rows.reduce((s,r)=>s+r.consumed,0);
+        if(!dm[d][prod.id]) dm[d][prod.id]={name:prod.name,delivered:0,consumed:0};
+        dm[d][prod.id].delivered+=delivered; dm[d][prod.id].consumed+=consumed;
+      });
+    });
+    return Object.entries(dm).map(([district,map])=>({district,rows:Object.values(map).sort((a,b)=>a.consumed-b.consumed)})).filter(e=>e.rows.length>0).sort((a,b)=>a.district.localeCompare(b.district));
+  },[customers,products,stockChecks,sales]);
+  return (
+    <div className="flex flex-col gap-4">
+      <Card>
+        <Eyebrow color={navy}>{editId ? "Qoldiqni tahrirlash" : "Qoldiqni tekshirish (aptekada)"}</Eyebrow>
+        <div className="flex flex-col gap-2.5">
+          <div>
+            <FieldLabel>Mijoz</FieldLabel>
+            <Sel value={customerId} onChange={e=>setCustomerId(e.target.value)}>
+              <option value="">Tanlang...</option>
+              {customers.map(c => (
+                <option key={c.id} value={c.id}>{c.name}{c.district ? ` (${c.district})` : ""}</option>
+              ))}
+            </Sel>
+          </div>
+          <div>
+            <FieldLabel>Mahsulot</FieldLabel>
+            <Sel value={productId} onChange={e=>{ setProductId(e.target.value); setUnit("dona"); }}>
+              <option value="">Tanlang...</option>
+              {products.map(p => (
+                <option key={p.id} value={p.id}>{p.name}</option>
+              ))}
+            </Sel>
+          </div>
+          {upp > 1 && (
+            <div>
+              <FieldLabel>Birlik</FieldLabel>
+              <UnitToggle unit={unit} setUnit={setUnit} unitsPerPack={upp} />
+            </div>
+          )}
+          <div>
+            <FieldLabel>Hozirgi qoldiq ({unit === "pachka" ? "pachka" : "dona"})</FieldLabel>
+            <TextInput type="number" value={qtyVal} onChange={e=>setQty(e.target.value)} placeholder="0" />
+            {unit === "pachka" && (
+              <div className="text-xs mt-1" style={{color:inkSoft}}>= {effQty} dona</div>
+            )}
+          </div>
+          <div className="flex gap-2">
+            <PrimaryButton onClick={submit} disabled={!customerId || !productId || qtyVal === ""}>Saqlash</PrimaryButton>
+            {editId && (
+              <button onClick={resetForm} className="px-4 rounded-md text-sm" style={{border:`1px solid ${lineC}`,color:inkSoft}}>Bekor</button>
+            )}
+          </div>
+        </div>
+      </Card>
+
+      {customerId && customerHistory.length > 0 && (
+        <Card>
+          <Eyebrow color={navy}>Shu mijoz tarixi</Eyebrow>
+          <div className="flex flex-col gap-3">
+            {customerHistory.map(h => (
+              <div key={h.productId}>
+                <div className="text-sm font-semibold mb-1.5">{h.productName}</div>
+                <div className="flex flex-col gap-1">
+                  {h.rows.map(r => (
+                    <div key={r.id} className="flex items-center justify-between text-xs" style={{color:inkSoft}}>
+                      <span>{formatDate(r.date)} — qoldiq: {r.remainingQty} dona</span>
+                      <span className="flex items-center gap-2">
+                        <span style={{color: r.consumed <= 0 ? rust : green, fontWeight:600}}>~{r.consumed} dona ketdi</span>
+                        <button onClick={()=>startEdit(r)} className="p-1">
+                          <Pencil size={12} style={{color:inkSoft}} />
+                        </button>
+                        {role === "admin" && (
+                          <ConfirmDelete onConfirm={()=>removeEntry(r.id)} />
+                        )}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      {byDistrict.length > 0 && (
+        <div className="flex flex-col gap-3">
+          <Eyebrow color={rust}>Tuman bo'yicha qoldiq tahlili</Eyebrow>
+          {byDistrict.map(e => (
+            <Card key={e.district}>
+              <Eyebrow color={navy}>{e.district}</Eyebrow>
+              <div className="flex flex-col gap-2">
+                {e.rows.slice(0,8).map(p => (
+                  <div key={p.name} className="flex justify-between text-sm">
+                    <span>{p.name}</span>
+                    <span style={{color: p.consumed <= 0 ? rust : inkSoft}}>{p.consumed}/{p.delivered} dona</span>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ============================================================
+function ReportsTab({sales,products,customers,stockChecks,stockByProduct,debtByCustomer}) {
+  const [period,setPeriod]=useState("day");
+  const [districtFilter,setDistrictFilter]=useState("Barchasi");
+  const todayStr = toLocalDateStr(new Date());
+  const [fromDate,setFromDate]=useState(todayStr);
+  const [toDate,setToDate]=useState(todayStr);
+  const countMap={day:14,week:8,month:6};
+  const effPeriod = period==="custom" ? "day" : period;
+  
+  const buckets=useMemo(()=>period==="custom"?customRangeBuckets(fromDate,toDate):lastBuckets(period,countMap[period]),[period,fromDate,toDate]);
+  const periodKeySet=useMemo(()=>new Set(buckets),[buckets]);
+  
+  const districts=useMemo(()=>Array.from(new Set(customers.map(c=>c.district&&c.district.trim()?c.district.trim():"Noma'lum"))).sort(),[customers]);
+  const scopedCustomers=useMemo(()=>districtFilter==="Barchasi"?customers:customers.filter(c=>(c.district&&c.district.trim()?c.district.trim():"Noma'lum")===districtFilter),[customers,districtFilter]);
+  const scopedIds=useMemo(()=>new Set(scopedCustomers.map(c=>c.id)),[scopedCustomers]);
+  const scopedSales=useMemo(()=>sales.filter(s=>scopedIds.has(s.customerId)),[sales,scopedIds]);
+  
+  const chartData=useMemo(()=>{
+    if(buckets.length === 0) return [];
+    const rm={},pm={};
+    scopedSales.forEach(s=>{
+      const k=bucketKey(s.date,effPeriod);
+      if(!periodKeySet.has(k)) return;
+      rm[k]=(rm[k]||0)+s.totalPrice; 
+      pm[k]=(pm[k]||0)+(s.totalPrice-s.costSnapshot*s.qty);
+    });
+    return buckets.map(k=>({key:k,label:bucketLabel(k,effPeriod),savdo:rm[k]||0,foyda:pm[k]||0}));
+  },[scopedSales,buckets,effPeriod, periodKeySet]);
+
+  const totalRevenue=chartData.reduce((s,d)=>s+d.savdo,0);
+  const totalProfit=chartData.reduce((s,d)=>s+d.foyda,0);
+  
+  const productQtyRows=useMemo(()=>{
+    const map={};
+    scopedSales.forEach(s=>{
+      if(!periodKeySet.has(bucketKey(s.date,effPeriod))) return;
+      if(!map[s.productId]) map[s.productId]={name:s.productName,qty:0,revenue:0};
+      map[s.productId].qty+=s.qty;map[s.productId].revenue+=s.totalPrice;
+    });
+    return Object.values(map).sort((a,b)=>b.qty-a.qty);
+  },[scopedSales,periodKeySet,effPeriod]);
+  
+  const debtors=scopedCustomers.map(c=>({...c,debt:debtByCustomer[c.id]||0})).filter(c=>c.debt>0).sort((a,b)=>b.debt-a.debt);
+  
+  const districtRows=useMemo(()=>{
+    const dm={};
+    customers.forEach(c=>{
+      const d=c.district&&c.district.trim()?c.district.trim():"Noma'lum";
+      if(!dm[d]) dm[d]={district:d,customerCount:0,revenue:0,profit:0,debt:0};
+      dm[d].customerCount++;
+      dm[d].debt+=Math.max(debtByCustomer[c.id]||0,0);
+    });
+    sales.forEach(s=>{
+      if(!periodKeySet.has(bucketKey(s.date,effPeriod))) return;
+      const c=customers.find(x=>x.id===s.customerId);
+      if(!c) return;
+      const d=c.district&&c.district.trim()?c.district.trim():"Noma'lum";
+      if(!dm[d]) return;
+      dm[d].revenue+=s.totalPrice;
+      dm[d].profit+=(s.totalPrice-s.costSnapshot*s.qty);
+    });
+    return Object.values(dm).sort((a,b)=>b.revenue-a.revenue);
+  },[customers,sales,debtByCustomer,periodKeySet,effPeriod]);
+  
+  const stockCheckCount=useMemo(()=>stockChecks.filter(c=>scopedIds.has(c.customerId)).length,[stockChecks,scopedIds]);
+  
+  const consumptionRows=useMemo(()=>{
+    const map={};
+    scopedCustomers.forEach(cust=>products.forEach(prod=>{
+      const rows=computeConsumptionRows(cust.id,prod.id,stockChecks,sales);
+      if(!rows.length) return;
+      const delivered=rows.reduce((s,r)=>s+r.delivered,0),consumed=rows.reduce((s,r)=>s+r.consumed,0);
+      if(!map[prod.id]) map[prod.id]={name:prod.name,delivered:0,consumed:0};
+      map[prod.id].delivered+=delivered; map[prod.id].consumed+=consumed;
+    }));
+    return Object.values(map).sort((a,b)=>a.consumed-b.consumed);
+  },[scopedCustomers,products,stockChecks,sales]);
+
+  const rangeInvalid = period==="custom" && fromDate && toDate && new Date(fromDate) > new Date(toDate);
+
+  const CustomTooltip = ({ active, payload, label }) => {
+    if (active && payload && payload.length) {
+      return (
+        <div className="rounded-md p-2.5 text-xs shadow-sm" style={{background: surface, border: `1px solid ${lineC}`}}>
+          <p className="font-semibold mb-1" style={{color: ink}}>{label}</p>
+          {payload.map((entry, index) => (
+            <p key={index} style={{color: entry.color || navy}}>
+              {entry.name}: <span className="font-bold" style={{fontFamily: mono}}>{formatSom(entry.value)} so'm</span>
+            </p>
+          ))}
+        </div>
+      );
+    }
+    return null;
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex gap-2">
+        {[{id:"day",label:"Kunlik"},{id:"week",label:"Haftalik"},{id:"month",label:"Oylik"},{id:"custom",label:"Tanlangan"}].map(o => (
+          <button
+            key={o.id}
+            onClick={()=>setPeriod(o.id)}
+            className="flex-1 py-2 rounded-md text-xs sm:text-sm font-semibold"
+            style={{
+              background: period===o.id ? navy : surface,
+              color: period===o.id ? paper : inkSoft,
+              border: `1px solid ${period===o.id ? navy : lineC}`,
+            }}
+          >
+            {o.label}
+          </button>
+        ))}
+      </div>
+
+      {period === "custom" && (
+        <Card>
+          <Eyebrow color={navy}>Sana oralig'i</Eyebrow>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <FieldLabel>Dan</FieldLabel>
+              <TextInput type="date" value={fromDate} max={toDate || undefined} onChange={e=>setFromDate(e.target.value)} />
+            </div>
+            <div>
+              <FieldLabel>Gacha</FieldLabel>
+              <TextInput type="date" value={toDate} min={fromDate || undefined} onChange={e=>setToDate(e.target.value)} />
+            </div>
+          </div>
+          {rangeInvalid && (
+            <div className="text-xs mt-2" style={{color:rust}}>"Dan" sana "Gacha" sanadan keyin bo'lmasligi kerak</div>
+          )}
+        </Card>
+      )}
+
+      <div>
+        <FieldLabel>Tuman</FieldLabel>
+        <Sel value={districtFilter} onChange={e=>setDistrictFilter(e.target.value)}>
+          <option value="Barchasi">Barchasi</option>
+          {districts.map(d => (
+            <option key={d} value={d}>{d}</option>
+          ))}
+        </Sel>
+      </div>
+
+      {districtFilter === "Barchasi" && districtRows.length > 0 && (
+        <Card>
+          <Eyebrow color={navy}>Tumanlar bo'yicha</Eyebrow>
+          <div className="flex flex-col gap-3">
+            {districtRows.map(d => (
+              <div key={d.district} className="pb-2.5" style={{borderBottom:`1px solid ${lineC}`}}>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-semibold text-sm">{d.district}</span>
+                  <span className="text-xs" style={{color:inkSoft}}>{d.customerCount} mijoz</span>
+                </div>
+                <div className="flex justify-between text-xs">
+                  <span style={{color:inkSoft}}>Savdo: <Money value={d.revenue} /></span>
+                  <span style={{color:inkSoft}}>Foyda: <Money value={d.profit} color={green} /></span>
+                </div>
+                {d.debt > 0 && (
+                  <div className="text-xs mt-0.5" style={{color:rust}}>Qarz: {formatSom(d.debt)} so'm</div>
+                )}
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      <div className="grid grid-cols-2 gap-3">
+        <MetricCard icon={Wallet} label="Davr savdosi" value={totalRevenue} accent={navy} />
+        <MetricCard icon={TrendingUp} label="Davr foydasi" value={totalProfit} accent={green} />
+      </div>
+
+      <Card>
+        <Eyebrow color={navy}>Savdo grafigi</Eyebrow>
+        {chartData.length === 0 ? (
+          <div className="text-sm py-8 text-center" style={{color:inkSoft}}>
+            {period === "custom" ? "Sana oralig'ini tanlang" : "Malumotlar hali yo'q"}
+          </div>
+        ) : (
+          <div style={{width:"100%",height:200}}>
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={chartData} margin={{top:5,right:5,left:-15,bottom:0}}>
+                <CartesianGrid stroke={lineC} vertical={false} />
+                <XAxis dataKey="label" tick={{fontSize:10,fill:inkSoft}} axisLine={{stroke:lineC}} tickLine={false} />
+                <YAxis
+                  tick={{fontSize:10,fill:inkSoft}}
+                  axisLine={false}
+                  tickLine={false}
+                  tickFormatter={v => v>=1000000 ? `${(v/1000000).toFixed(1)}M` : formatSom(v)}
+                />
+                <Tooltip content={<CustomTooltip />} />
+                <Bar dataKey="savdo" name="Savdo" fill={navy} radius={[3,3,0,0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        )}
+      </Card>
+
+      <Card>
+        <Eyebrow color={navy}>Mahsulot bo'yicha sotilgan miqdor</Eyebrow>
+        <div className="flex flex-col gap-2">
+          {productQtyRows.length === 0 && (
+            <div className="text-sm" style={{color:inkSoft}}>Davrda sotuv yo'q</div>
+          )}
+          {productQtyRows.map(p => (
+            <div key={p.name} className="flex justify-between text-sm">
+              <span>{p.name}</span>
+              <span className="flex items-center gap-2">
+                <span style={{color:inkSoft}}>{p.qty} dona</span>
+                <Money value={p.revenue} />
+              </span>
+            </div>
+          ))}
+        </div>
+      </Card>
+
+      <Card>
+        <Eyebrow color={navy}>Qoldiq tekshiruvlari{districtFilter !== "Barchasi" ? ` — ${districtFilter}` : ""}</Eyebrow>
+        <div className="text-sm mb-3" style={{color:inkSoft}}>
+          Jami: <span className="font-semibold" style={{color:ink}}>{stockCheckCount} ta</span>
+        </div>
+        <div className="flex flex-col gap-2">
+          {consumptionRows.length === 0 && (
+            <div className="text-sm" style={{color:inkSoft}}>Qoldiq tekshiruvi kiritilmagan</div>
+          )}
+          {consumptionRows.slice(0,10).map(p => (
+            <div key={p.name} className="flex justify-between text-sm">
+              <span>{p.name}</span>
+              <span style={{color: p.consumed <= 0 ? rust : inkSoft}}>{p.consumed}/{p.delivered} dona ketgan</span>
+            </div>
+          ))}
+        </div>
+      </Card>
+
+      <Card>
+        <Eyebrow color={rust}>Ombordagi qoldiq</Eyebrow>
+        <div className="flex flex-col gap-2">
+          {products.map(p => {
+            const s = stockByProduct[p.id] || 0;
+            return (
+              <div key={p.id} className="flex justify-between text-sm">
+                <span>{p.name}</span>
+                <span className="flex items-center gap-2">
+                  <span style={{color: s <= 0 ? rust : inkSoft}}>{s} dona</span>
+                  <Money value={s * p.costPrice} />
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </Card>
+
+      <Card>
+        <Eyebrow color={rust}>Qarzdorlar</Eyebrow>
+        <div className="flex flex-col gap-2">
+          {debtors.length === 0 && (
+            <div className="text-sm" style={{color:inkSoft}}>Qarzdorlar yo'q</div>
+          )}
+          {debtors.map(c => (
+            <div key={c.id} className="flex justify-between text-sm">
+              <span>{c.name}</span>
+              <Money value={c.debt} color={rust} />
+            </div>
+          ))}
+        </div>
+      </Card>
+    </div>
+  );
+}
